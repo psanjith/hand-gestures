@@ -41,7 +41,7 @@ base_options = python.BaseOptions(model_asset_path='hand_landmarker.task')
 options = vision.HandLandmarkerOptions(base_options=base_options, num_hands=1, min_hand_detection_confidence=0.7)
 detector = vision.HandLandmarker.create_from_options(options)
 
-cap = cv2.VideoCapture(0)
+cap = cv2.VideoCapture(1)
 
 file_exists = os.path.isfile(OUTPUT_FILE)
 
@@ -60,7 +60,7 @@ for gesture in GESTURES:
     while count < SAMPLES_PER_GESTURE:
         ret, frame = cap.read()
         if not ret:
-            break
+            continue
 
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
