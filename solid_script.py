@@ -239,7 +239,7 @@ class Sparks:
 
     def draw(self, frame, now, tip):
         if tip is not None:
-            for _ in range(3):
+            for _ in range(1):
                 self.live.append((now, np.array(tip), self.rng.normal(0, 110, 2),
                                   self.rng.uniform(0.3, 0.8), self.rng.uniform(4, 11)))
         self.live = [s for s in self.live if now - s[0] < s[3]]

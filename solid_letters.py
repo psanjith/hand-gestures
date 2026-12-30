@@ -76,7 +76,7 @@ def outline(char, unit, kind, tilt, rng):
     mask = np.zeros((int(6 * unit) + 2 * pad, int(cols * unit) + 2 * pad), np.uint8)
     middle = np.array([cols / 2, 3.0])
     turn = np.array([[np.cos(tilt), -np.sin(tilt)], [np.sin(tilt), np.cos(tilt)]])
-    half = (0.66 if char in 'MNW' else 0.84) * unit  # busy letters need thinner strokes
+    heavy, fine = (0.80, 0.62) if char in 'MNW' else (1.08, 0.70)  # busy letters are lighter
     for line in GLYPHS[char]:
         p = np.array([(int(a) - first, int(b)) for a, b in line.split()], float)
         p = ((p - middle) @ turn.T + middle) * unit + pad
@@ -90,6 +90,8 @@ def outline(char, unit, kind, tilt, rng):
                     cv2.circle(mask, tuple(int(v) for v in c),
                                int(unit * rng.uniform(0.62, 0.98)), 255, -1)
                 continue
+            # Bold uprights and finer crossbars, like a broad brush.
+            half = (fine + (heavy - fine) * abs(along[1])) * unit
             across = np.array([-along[1], along[0]]) * half
             normals.append((a, across))
             # Square off the free ends only; joints get a proper corner below.
@@ -100,7 +102,7 @@ def outline(char, unit, kind, tilt, rng):
             cv2.fillPoly(mask, [np.int32([a + across, b + across, b - across, a - across])], 255)
         for i in range(0 if closed else 1, len(normals)):
             (_, n1), (joint, n2) = normals[i - 1], normals[i]
-            bend = 1 + n1 @ n2 / half ** 2
+            bend = 1 + n1 @ n2 / (np.linalg.norm(n1) * np.linalg.norm(n2))
             tip = (n1 + n2) / max(bend, 0.75)  # blunt very sharp corners
             for side in (1, -1):
                 cv2.fillPoly(mask, [np.int32([joint, joint + side * n1, joint + side * tip,
@@ -113,7 +115,7 @@ def reshape(mask, kind, unit, rng, frame):
     h, w = mask.shape
     if kind in ("stone", "ice", "wood"):
         # Redraw the edge from straight cuts, nudging the corners.
-        cut, nudge = {"stone": (0.10, 0.13), "ice": (0.05, 0.20), "wood": (0.03, 0.05)}[kind]
+        cut, nudge = {"stone": (0.10, 0.09), "ice": (0.08, 0.12), "wood": (0.04, 0.03)}[kind]
         found, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         out = np.zeros_like(mask)
         shapes = []
@@ -140,20 +142,22 @@ def reshape(mask, kind, unit, rng, frame):
     return mask
 
 
-def bend(mask, unit, rng, frame):
+def bend(mask, unit, rng, frame, wobble):
     """Curve the letter as if drawn by hand, slightly differently each frame."""
     h, w = mask.shape
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     a, b, c, d = rng.uniform(0, 2 * np.pi, 4)
-    lean, flare = rng.uniform(-0.25, 0.25), rng.uniform(0.02, 0.16)
+    lean, flare = rng.uniform(-0.12, 0.12), rng.uniform(0.04, 0.10)
     redraw = np.random.default_rng([int(a * 1e6), frame]).uniform(-0.35, 0.35, 2)
     down = (ys - h / 2) / (3 * unit)  # -1 at the top of the letter, 1 at the bottom
     side = (xs - w / 2) / unit
-    dx = (0.26 * np.sin(ys / unit * 0.75 + a) + 0.07 * np.sin(ys / unit * 2.3 + b + redraw[0])
+    dx = (0.13 * np.sin(ys / unit * 0.6 + a) + wobble * np.sin(ys / unit * 2.3 + b + redraw[0])
           + lean * down ** 2 + flare * side * down)  # a wider foot gives it weight
-    dy = 0.24 * np.sin(xs / unit * 0.8 + c) + 0.07 * np.sin(xs / unit * 2.1 + d + redraw[1])
-    return cv2.remap(mask, xs + np.float32(dx * unit), ys + np.float32(dy * unit),
-                     cv2.INTER_NEAREST)
+    dy = 0.13 * np.sin(xs / unit * 0.6 + c) + wobble * np.sin(xs / unit * 2.1 + d + redraw[1])
+    bent = cv2.remap(mask, xs + np.float32(dx * unit), ys + np.float32(dy * unit),
+                     cv2.INTER_LINEAR)
+    # Soften, then cut again, so that the outline is smooth and not stepped.
+    return np.uint8(cv2.GaussianBlur(bent, (0, 0), max(1.0, 0.05 * unit)) > 127) * 255
 
 
 def pose(color, alpha, foot, angle, wide, tall):
@@ -190,9 +194,9 @@ def make_letter(char, height, material, seed, frame=0):
     dark, middle, light, side, ink = [np.array(c, np.float32) for c in colors]
     rng = np.random.default_rng(seed)
     unit = height * DETAIL / 7.6
-    tilt = np.radians(rng.uniform(-8, 8))
+    tilt = np.radians(rng.uniform(-4, 4))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
-    face = bend(face, unit, rng, frame)
+    face = bend(face, unit, rng, frame, 0.05 if kind in MOVING else 0.0)
     redraw = np.random.default_rng([seed, frame])
     base = face
     if kind == "fire":
@@ -213,28 +217,26 @@ def make_letter(char, height, material, seed, frame=0):
 
     if kind == "metal":
         # A hard horizon, like polished metal reflecting ground and sky.
-        horizon = h * 0.52 + 0.35 * unit * np.sin(xs / unit * 0.8 + rng.uniform(0, 6))
+        horizon = h * 0.54 - 0.16 * (xs - w / 2)
         color[ys > horizon] = dark
         color[np.abs(ys - horizon + 0.22 * unit) < 0.13 * unit] = light
         color[(ys > horizon + 1.9 * unit)] = middle
         color[lower], color[upper] = side * 0.4 + dark * 0.6, light
     elif kind == "stone":
         color[lower], color[upper] = dark, light
-        for _ in range(5):  # cracks, then a few chips
-            p = [np.array([rng.uniform(0.2, 0.8) * w, rng.uniform(0.2, 0.8) * h])]
-            for _ in range(3):
-                p.append(p[-1] + rng.uniform(-0.75, 0.75, 2) * unit)
-            lines([p], ink, 0.07 * unit)
-        for _ in range(9):
-            c = rng.uniform(0.15, 0.85, 2) * (w, h)
-            cv2.fillPoly(color, [np.int32(c + rng.uniform(-0.24, 0.24, (4, 2)) * unit)],
-                         [float(v) for v in dark])
+        for _ in range(2):  # a crack runs one way, thinning as it goes
+            at, way = rng.uniform(0.3, 0.7, 2) * (w, h), rng.uniform(0, 2 * np.pi)
+            for k in range(4):
+                step = way + rng.uniform(-0.7, 0.7)
+                to = at + rng.uniform(0.35, 0.7) * unit * np.array([np.cos(step), np.sin(step)])
+                lines([[at, to]], ink, (0.13 - 0.028 * k) * unit)
+                at = to
     elif kind == "wood":
         color[lower] = dark
-        rows = int(h / (0.42 * unit))
+        rows = int(h / (0.62 * unit))
         for r in range(rows):  # long wandering grain lines with gaps
             x = np.arange(0, w, max(2, int(unit / 5)))
-            y = r * 0.42 * unit + 0.5 * unit * wave(len(x), 14, rng)
+            y = r * 0.62 * unit + 0.5 * unit * wave(len(x), 14, rng)
             for part in np.array_split(np.c_[x, y], max(1, int(w / (3.2 * unit)))):
                 if len(part) > 2:
                     lines([part[:-1]], dark if r % 3 else ink * 0.4 + dark * 0.6,
@@ -247,8 +249,8 @@ def make_letter(char, height, material, seed, frame=0):
         color[upper] = light
     elif kind == "ice":
         # Flat facets: each pixel takes the tone of its nearest random point.
-        n = max(8, int(w * h / (1.5 * unit) ** 2))
-        seeds = rng.random((n, 2)) * (w, h)
+        n = max(8, int(w * h / (1.9 * unit) ** 2))
+        seeds = rng.random((n, 2)) * (w, h)  # few, large facets
         small = np.stack([xs[::4, ::4], ys[::4, ::4]], -1)[:, :, None] - seeds
         near = np.argmin((small ** 2).sum(-1), axis=2).astype(np.float32)
         near = cv2.resize(near, (w, h), interpolation=cv2.INTER_NEAREST).astype(int)
@@ -277,7 +279,7 @@ def make_letter(char, height, material, seed, frame=0):
                         [float(v) for v in dark * 0.9], max(1, int(0.09 * unit)))
 
     # Push the letter back in depth, then ink around the block and its front.
-    depth = 0 if kind in ("fire", "bolt") else int((0.55 if kind == "cloud" else 1.15) * unit)
+    depth = 0 if kind in ("fire", "bolt") else int((0.55 if kind == "cloud" else 0.85) * unit)
     grown = np.eye(depth + 1, dtype=np.uint8)
     body = cv2.dilate(face, grown, anchor=(depth, depth)) if depth else face
     out = np.empty_like(color)
@@ -340,14 +342,14 @@ class SolidWord:
         # Letter widths in units of height / 7.6, to fit long words on screen.
         step = [(0 if c == "I" else 4) + 2.15 for c in word]
         height = int(np.clip((high - low)[1] * 1.5, 0.40 * h, 0.62 * h))
-        self.height = height = int(min(height, 0.96 * w * 7.6 / sum(step)))
+        self.height = height = int(min(height, 0.94 * w * 7.6 / (sum(step) + 2.0)))
         self.unit = unit = height / 7.6
         self.margin = margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
-        total, tall = sum(step) * unit, (6 + 2 * margin) * unit
-        x = np.clip((low + high)[0] / 2 - total / 2, 8, max(8, w - 8 - total))
+        total, tall = (sum(step) + 2.0) * unit, (6 + 2 * margin) * unit
+        x = np.clip((low + high)[0] / 2 - total / 2, 10, max(10, w - 10 - total))
         y = np.clip((low + high)[1] / 2 - tall / 2, 0, max(0, h - 10 - tall))
         starts = np.r_[0, np.cumsum(step)[:-1]] * unit
-        self.places = np.array([(x + s - (margin - 1.2) * unit, y + rng.uniform(-0.55, 0.55) * unit)
+        self.places = np.array([(x + s - (margin - 1.9) * unit, y + rng.uniform(-0.25, 0.25) * unit)
                                 for s in starts])
         self.floor = h - (6 + margin + 2.1) * unit  # resting height of a fallen letter
 
@@ -375,7 +377,7 @@ class SolidWord:
         self.worker.start()
 
     def build(self):
-        frames = 3 if self.kind in MOVING else 2
+        frames = 3 if self.kind in MOVING else 1
         self.letters = [[make_letter(c, self.height, self.material, seed, f)
                          for f in range(frames)] for c, seed in zip(self.word, self.seeds)]
 
@@ -524,7 +526,7 @@ class SolidWord:
             middle = np.array([x + wide / 2, y + high / 2])
             scale = 1.0
             if age < POP:  # it snaps solid with a small overshoot
-                scale = 1 + 0.35 * np.sin(np.pi * age / POP)
+                scale = 1 + 0.12 * np.sin(np.pi * age / POP)
                 shake = max(shake, 0.35 * (1 - age / POP))
             if gone > 0:
                 if gone >= 1:
@@ -541,10 +543,10 @@ class SolidWord:
                     color = np.where(bars[..., None], np.float32(self.light), color)
             # Springy squash: hard at first, then a wobble that dies away.
             hit = landed if landed is not None else age
-            spring = np.exp(-6.5 * hit) * np.cos(21 * hit) * (0.24 if landed is not None else 0.30)
-            tall_by = 1 - spring + 0.16 * falling
-            sway = 0.0 if landed is not None else 0.045 * np.sin(1.9 * t + 1.7 * i)
-            angle = sway + 0.5 * spring * (1 if i % 2 else -1)
+            spring = np.exp(-6.5 * hit) * np.cos(21 * hit) * (0.09 if landed is not None else 0.08)
+            tall_by = 1 - spring + 0.05 * falling
+            sway = 0.0 if landed is not None else 0.012 * np.sin(1.9 * t + 1.7 * i)
+            angle = sway + 0.2 * spring * (1 if i % 2 else -1)
             if gone > 0:
                 angle += 0.5 * gone * (1 if i % 2 else -1)
             foot = high - (self.margin - 1.0) * self.unit
@@ -569,7 +571,7 @@ class SolidWord:
         elif gone >= 1:  # it hits: a flash in its own colour
             tint(frame, self.light, max(0.0, 0.95 - (gone - 1) * LAUNCH / 0.35))
         if shake > 0:
-            d = 11 * shake * np.array([np.sin(t * 95), np.cos(t * 80)])
+            d = 7 * shake * np.array([np.sin(t * 95), np.cos(t * 80)])
             frame = cv2.warpAffine(frame, np.float32([[1, 0, d[0]], [0, 1, d[1]]]),
                                    frame.shape[1::-1], borderMode=cv2.BORDER_REFLECT)
         return frame
