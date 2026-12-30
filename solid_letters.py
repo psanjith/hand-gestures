@@ -26,7 +26,7 @@ FLARE, FLOW, STAGGER, POP = 0.10, 0.28, 0.06, 0.16  # seconds
 REST = 0.30     # how long heavy words hang before they fall
 LAUNCH = 0.50   # how long a thrown word takes to leave
 REDRAW = 8   # drawings per second for moving materials, like hand animation
-MARGIN, FLAME_MARGIN = 3.3, 3.9  # empty space around a letter, in units
+MARGIN, FLAME_MARGIN = 3.9, 4.3  # empty space around a letter, in units
 DETAIL = 2   # letters are drawn this much larger, then shrunk for clean edges
 
 # kind, then colours (blue, green, red): shadow, middle, light, side, outline
@@ -140,6 +140,32 @@ def reshape(mask, kind, unit, rng, frame):
     return mask
 
 
+def bend(mask, unit, rng, frame):
+    """Curve the letter as if drawn by hand, slightly differently each frame."""
+    h, w = mask.shape
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    a, b, c, d = rng.uniform(0, 2 * np.pi, 4)
+    lean, flare = rng.uniform(-0.25, 0.25), rng.uniform(0.02, 0.16)
+    redraw = np.random.default_rng([int(a * 1e6), frame]).uniform(-0.35, 0.35, 2)
+    down = (ys - h / 2) / (3 * unit)  # -1 at the top of the letter, 1 at the bottom
+    side = (xs - w / 2) / unit
+    dx = (0.26 * np.sin(ys / unit * 0.75 + a) + 0.07 * np.sin(ys / unit * 2.3 + b + redraw[0])
+          + lean * down ** 2 + flare * side * down)  # a wider foot gives it weight
+    dy = 0.24 * np.sin(xs / unit * 0.8 + c) + 0.07 * np.sin(xs / unit * 2.1 + d + redraw[1])
+    return cv2.remap(mask, xs + np.float32(dx * unit), ys + np.float32(dy * unit),
+                     cv2.INTER_NEAREST)
+
+
+def pose(color, alpha, foot, angle, wide, tall):
+    """Turn, squash or stretch a drawing about the bottom of the letter."""
+    h, w = alpha.shape
+    c, s = np.cos(angle), np.sin(angle)
+    turn = np.array([[c * wide, -s * tall], [s * wide, c * tall]])
+    pivot = np.array([w / 2, foot])
+    move = np.float32(np.c_[turn, pivot - turn @ pivot])
+    return cv2.warpAffine(color, move, (w, h)), cv2.warpAffine(alpha, move, (w, h))
+
+
 def flames(mask, reach, unit, rng):
     """Pull the top edges of a mask up into a few big, leaning tongues."""
     n = mask.shape[1]
@@ -166,6 +192,7 @@ def make_letter(char, height, material, seed, frame=0):
     unit = height * DETAIL / 7.6
     tilt = np.radians(rng.uniform(-8, 8))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
+    face = bend(face, unit, rng, frame)
     redraw = np.random.default_rng([seed, frame])
     base = face
     if kind == "fire":
@@ -315,7 +342,7 @@ class SolidWord:
         height = int(np.clip((high - low)[1] * 1.5, 0.40 * h, 0.62 * h))
         self.height = height = int(min(height, 0.96 * w * 7.6 / sum(step)))
         self.unit = unit = height / 7.6
-        margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
+        self.margin = margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
         total, tall = sum(step) * unit, (6 + 2 * margin) * unit
         x = np.clip((low + high)[0] / 2 - total / 2, 8, max(8, w - 8 - total))
         y = np.clip((low + high)[1] / 2 - tall / 2, 0, max(0, h - 10 - tall))
@@ -348,7 +375,7 @@ class SolidWord:
         self.worker.start()
 
     def build(self):
-        frames = 3 if self.kind in MOVING else 1
+        frames = 3 if self.kind in MOVING else 2
         self.letters = [[make_letter(c, self.height, self.material, seed, f)
                          for f in range(frames)] for c, seed in zip(self.word, self.seeds)]
 
@@ -482,13 +509,16 @@ class SolidWord:
                         cv2.circle(frame, (int(q[0]), int(q[1])), int(r + grow_by), tone, -1, cv2.LINE_AA)
                 continue
             age = mine - FLOW
-            color, alpha, face = drawings[int(t * REDRAW + i) % len(drawings)]
+            speed = REDRAW if self.kind in MOVING else REDRAW / 2
+            color, alpha, face = drawings[int(t * speed + i) % len(drawings)]
             high, wide = alpha.shape
             x, y = place + self.offset
-            landed = None
+            landed, falling = None, 0.0
             if self.heavy:
                 drop, landed = self.fall(i, since - solid)
                 y += drop
+                if landed is None and drop > 0:
+                    falling = min(1.0, drop / (0.3 * h))
             else:
                 y += 0.03 * self.height * np.sin(2.2 * t + 0.6 * i) * min(1, age)
             middle = np.array([x + wide / 2, y + high / 2])
@@ -509,6 +539,16 @@ class SolidWord:
                 bars = ((np.abs(far) < 13) | (np.abs(far - 30) < 5)) & (face > 0.5)
                 if bars.any():
                     color = np.where(bars[..., None], np.float32(self.light), color)
+            # Springy squash: hard at first, then a wobble that dies away.
+            hit = landed if landed is not None else age
+            spring = np.exp(-6.5 * hit) * np.cos(21 * hit) * (0.24 if landed is not None else 0.30)
+            tall_by = 1 - spring + 0.16 * falling
+            sway = 0.0 if landed is not None else 0.045 * np.sin(1.9 * t + 1.7 * i)
+            angle = sway + 0.5 * spring * (1 if i % 2 else -1)
+            if gone > 0:
+                angle += 0.5 * gone * (1 if i % 2 else -1)
+            foot = high - (self.margin - 1.0) * self.unit
+            color, alpha = pose(color, alpha, foot, angle, 1 / np.sqrt(tall_by), tall_by)
             if scale != 1:
                 shape = (int(wide * scale), int(high * scale))
                 color, alpha = cv2.resize(color, shape), cv2.resize(alpha, shape)
