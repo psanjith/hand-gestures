@@ -4,23 +4,17 @@ Everything is flat colour with hard-edged shadows and ink outlines. Each kind of
 material changes the outline of the letters as well as their colour.
 """
 import threading
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
-# Centre lines of our own block alphabet, on a grid 4 wide and 6 tall.
-GLYPHS = {
-    "A": ["06 02 20 42 46", "04 44"], "B": ["00 06 36 45 44 33 42 41 30 00", "03 33"],
-    "C": ["41 30 10 01 05 16 36 45"], "D": ["00 06 26 44 42 20 00"],
-    "E": ["40 00 06 46", "03 33"], "F": ["40 00 06", "03 33"],
-    "G": ["41 30 10 01 05 16 36 45 43 23"], "H": ["00 06", "40 46", "03 43"],
-    "I": ["20 26"], "J": ["40 45 36 16 05"], "K": ["00 06", "40 03 46"],
-    "L": ["00 06 46"], "M": ["06 00 23 40 46"], "N": ["06 00 46 40"],
-    "O": ["10 30 41 45 36 16 05 01 10"], "P": ["06 00 30 41 42 33 03"],
-    "Q": ["10 30 41 45 36 16 05 01 10", "24 46"], "R": ["06 00 30 41 42 33 03", "23 46"],
-    "S": ["41 30 10 01 02 13 33 44 45 36 16 05"], "T": ["00 40", "20 26"],
-    "U": ["00 05 16 36 45 40"], "V": ["00 26 40"], "W": ["00 16 23 36 40"],
-    "X": ["00 46", "40 06"], "Y": ["00 23 40", "23 26"], "Z": ["00 40 06 46"]}
+# Luckiest Guy by Astigmatic, Apache License 2.0 (see fonts/).
+FONT_FILE = str(Path(__file__).parent / "fonts" / "LuckiestGuy.ttf")
+CAPITAL = 7.4   # height of a capital letter, in units
+SPACING = 0.45  # gap between letters, in units
 
 APPEAR = 0.15   # how long the word takes to form
 LAUNCH = 0.50   # how long a thrown word takes to leave
@@ -70,44 +64,31 @@ def wave(n, size, rng):
     return np.interp(np.arange(n) / size, np.arange(len(knots)), knots)
 
 
+@lru_cache(maxsize=16)
+def font_for(unit):
+    """The font at the size where capitals are CAPITAL units tall."""
+    box = ImageFont.truetype(FONT_FILE, 1000).getbbox("H")
+    return ImageFont.truetype(FONT_FILE, max(1, round(1000 * CAPITAL * unit / (box[3] - box[1]))))
+
+
+def letter_width(char):
+    """Width of a letter in units."""
+    box = font_for(100).getbbox(char)
+    return (box[2] - box[0]) / 100
+
+
 def outline(char, unit, kind, tilt, rng):
     """The front of one letter, as a mask."""
-    cols, first = (0, 2) if char == "I" else (4, 0)
+    font = font_for(unit)
+    box, top = font.getbbox(char), font.getbbox("H")[1]
     pad = int((FLAME_MARGIN if kind == "fire" else MARGIN) * unit)
-    mask = np.zeros((int(6 * unit) + 2 * pad, int(cols * unit) + 2 * pad), np.uint8)
-    middle = np.array([cols / 2, 3.0])
-    turn = np.array([[np.cos(tilt), -np.sin(tilt)], [np.sin(tilt), np.cos(tilt)]])
-    heavy, fine = (0.80, 0.62) if char in 'MNW' else (1.08, 0.70)  # busy letters are lighter
-    for line in GLYPHS[char]:
-        p = np.array([(int(a) - first, int(b)) for a, b in line.split()], float)
-        p = ((p - middle) @ turn.T + middle) * unit + pad
-        closed = np.allclose(p[0], p[-1])
-        normals = []
-        for i, (a, b) in enumerate(zip(p, p[1:])):
-            along = (b - a) / np.linalg.norm(b - a)
-            if kind == "cloud":
-                for t in np.arange(0, np.linalg.norm(b - a) + 1, 0.55 * unit):
-                    c = a + along * t + rng.normal(0, 0.1 * unit, 2)
-                    cv2.circle(mask, tuple(int(v) for v in c),
-                               int(unit * rng.uniform(0.62, 0.98)), 255, -1)
-                continue
-            # Bold uprights and finer crossbars, like a broad brush.
-            half = (fine + (heavy - fine) * abs(along[1])) * unit
-            across = np.array([-along[1], along[0]]) * half
-            normals.append((a, across))
-            # Square off the free ends only; joints get a proper corner below.
-            if not closed and i == 0:
-                a = a - along * half * 0.92
-            if not closed and i == len(p) - 2:
-                b = b + along * half * 0.92
-            cv2.fillPoly(mask, [np.int32([a + across, b + across, b - across, a - across])], 255)
-        for i in range(0 if closed else 1, len(normals)):
-            (_, n1), (joint, n2) = normals[i - 1], normals[i]
-            bend = 1 + n1 @ n2 / (np.linalg.norm(n1) * np.linalg.norm(n2))
-            tip = (n1 + n2) / max(bend, 0.75)  # blunt very sharp corners
-            for side in (1, -1):
-                cv2.fillPoly(mask, [np.int32([joint, joint + side * n1, joint + side * tip,
-                                              joint + side * n2])], 255)
+    page = Image.new("L", (box[2] - box[0] + 2 * pad, int(CAPITAL * unit) + 2 * pad))
+    ImageDraw.Draw(page).text((pad - box[0], pad - top), char, 255, font)
+    mask = np.uint8(np.array(page.rotate(np.degrees(tilt), Image.BICUBIC)) > 127) * 255
+    if kind == "cloud":  # puffs all along the edge
+        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+            for x, y in c[::max(1, int(0.75 * unit)), 0]:
+                cv2.circle(mask, (int(x), int(y)), int(unit * rng.uniform(0.35, 0.60)), 255, -1)
     return mask
 
 
@@ -141,24 +122,6 @@ def reshape(mask, kind, unit, rng, frame):
             dy = 0.30 * unit * saw(xs / unit / 1.5 + frame * 0.37)
         return cv2.remap(mask, xs + np.float32(dx), ys + np.float32(dy), cv2.INTER_NEAREST)
     return mask
-
-
-def bend(mask, unit, rng, frame, wobble):
-    """Curve the letter as if drawn by hand, slightly differently each frame."""
-    h, w = mask.shape
-    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
-    a, b, c, d = rng.uniform(0, 2 * np.pi, 4)
-    lean, flare = rng.uniform(-0.12, 0.12), rng.uniform(0.04, 0.10)
-    redraw = np.random.default_rng([int(a * 1e6), frame]).uniform(-0.35, 0.35, 2)
-    down = (ys - h / 2) / (3 * unit)  # -1 at the top of the letter, 1 at the bottom
-    side = (xs - w / 2) / unit
-    dx = (0.13 * np.sin(ys / unit * 0.6 + a) + wobble * np.sin(ys / unit * 2.3 + b + redraw[0])
-          + lean * down ** 2 + flare * side * down)  # a wider foot gives it weight
-    dy = 0.13 * np.sin(xs / unit * 0.6 + c) + wobble * np.sin(xs / unit * 2.1 + d + redraw[1])
-    bent = cv2.remap(mask, xs + np.float32(dx * unit), ys + np.float32(dy * unit),
-                     cv2.INTER_LINEAR)
-    # Soften, then cut again, so that the outline is smooth and not stepped.
-    return np.uint8(cv2.GaussianBlur(bent, (0, 0), max(1.0, 0.05 * unit)) > 127) * 255
 
 
 def flame_roots(mask, unit, rng):
@@ -200,9 +163,8 @@ def make_letter(char, height, material, seed, frame=0):
     dark, middle, light, side, ink = [np.array(c, np.float32) for c in colors]
     rng = np.random.default_rng(seed)
     unit = height * DETAIL / 7.6
-    tilt = np.radians(rng.uniform(-4, 4))
+    tilt = np.radians(rng.uniform(-2.5, 2.5))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
-    face = bend(face, unit, rng, frame, 0.05 if kind in MOVING else 0.0)
     base = face
     if kind == "fire":
         roots = flame_roots(base, unit, rng)
@@ -334,15 +296,15 @@ class SolidWord:
         self.material = SPELL_MATERIAL.get(word, "stone")
         self.kind = MATERIALS[self.material][0]
         # Letter widths in units of height / 7.6, to fit long words on screen.
-        step = [(0 if c == "I" else 4) + 2.15 for c in word]
+        step = [letter_width(c) + SPACING for c in word]
         height = int(np.clip((high - low)[1] * 1.5, 0.40 * h, 0.62 * h))
-        self.height = height = int(min(height, 0.94 * w * 7.6 / (sum(step) + 2.0)))
+        self.height = height = int(min(height, 0.94 * w * 7.6 / (sum(step) + 1.6)))
         unit = height / 7.6
         margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
-        total, tall = (sum(step) + 2.0) * unit, (6 + 2 * margin) * unit
+        total, tall = (sum(step) + 1.6) * unit, (CAPITAL + 2 * margin) * unit
         # The word appears where it was written.
         x = np.clip((low + high)[0] / 2 - total / 2, 10, max(10, w - 10 - total))
-        edge = (margin - 1.9) * unit  # empty border that may leave the screen
+        edge = (margin - 0.4) * unit  # empty border that may leave the screen
         y = np.clip((low + high)[1] / 2 - tall / 2, -edge, max(-edge, h - tall + edge))
         starts = np.r_[0, np.cumsum(step)[:-1]] * unit
         self.places = np.array([(x + s - edge, y + rng.uniform(-0.25, 0.25) * unit)
