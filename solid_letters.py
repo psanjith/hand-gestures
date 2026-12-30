@@ -22,11 +22,11 @@ GLYPHS = {
     "U": ["00 05 16 36 45 40"], "V": ["00 26 40"], "W": ["00 16 23 36 40"],
     "X": ["00 46", "40 06"], "Y": ["00 23 40", "23 26"], "Z": ["00 40 06 46"]}
 
-FLARE, FLOW, STAGGER, POP = 0.20, 0.40, 0.09, 0.16  # seconds
-REST = 0.45     # how long heavy words hang before they fall
+FLARE, FLOW, STAGGER, POP = 0.10, 0.28, 0.06, 0.16  # seconds
+REST = 0.30     # how long heavy words hang before they fall
 LAUNCH = 0.50   # how long a thrown word takes to leave
 REDRAW = 8   # drawings per second for moving materials, like hand animation
-MARGIN, FLAME_MARGIN = 2.7, 3.5  # empty space around a letter, in units
+MARGIN, FLAME_MARGIN = 3.3, 3.9  # empty space around a letter, in units
 DETAIL = 2   # letters are drawn this much larger, then shrunk for clean edges
 
 # kind, then colours (blue, green, red): shadow, middle, light, side, outline
@@ -164,7 +164,7 @@ def make_letter(char, height, material, seed, frame=0):
     dark, middle, light, side, ink = [np.array(c, np.float32) for c in colors]
     rng = np.random.default_rng(seed)
     unit = height * DETAIL / 7.6
-    tilt = np.radians(rng.uniform(-4.5, 4.5))
+    tilt = np.radians(rng.uniform(-8, 8))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
     redraw = np.random.default_rng([seed, frame])
     base = face
@@ -250,7 +250,7 @@ def make_letter(char, height, material, seed, frame=0):
                         [float(v) for v in dark * 0.9], max(1, int(0.09 * unit)))
 
     # Push the letter back in depth, then ink around the block and its front.
-    depth = 0 if kind in ("fire", "bolt") else int((0.35 if kind == "cloud" else 0.75) * unit)
+    depth = 0 if kind in ("fire", "bolt") else int((0.55 if kind == "cloud" else 1.15) * unit)
     grown = np.eye(depth + 1, dtype=np.uint8)
     body = cv2.dilate(face, grown, anchor=(depth, depth)) if depth else face
     out = np.empty_like(color)
@@ -311,18 +311,18 @@ class SolidWord:
         self.kind, self.shade, self.tone, self.light, _, self.dark = MATERIALS[self.material]
         self.heavy = self.kind in ("metal", "stone", "wood") and word not in ("GUARD", "HOLE")
         # Letter widths in units of height / 7.6, to fit long words on screen.
-        step = [(0 if c == "I" else 4) + 2.35 for c in word]
-        height = int(np.clip((high - low)[1] * 1.15, 0.25 * h, 0.48 * h))
-        self.height = height = int(min(height, 0.92 * w * 7.6 / sum(step)))
+        step = [(0 if c == "I" else 4) + 2.15 for c in word]
+        height = int(np.clip((high - low)[1] * 1.5, 0.40 * h, 0.62 * h))
+        self.height = height = int(min(height, 0.96 * w * 7.6 / sum(step)))
         self.unit = unit = height / 7.6
         margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
         total, tall = sum(step) * unit, (6 + 2 * margin) * unit
         x = np.clip((low + high)[0] / 2 - total / 2, 8, max(8, w - 8 - total))
         y = np.clip((low + high)[1] / 2 - tall / 2, 0, max(0, h - 10 - tall))
         starts = np.r_[0, np.cumsum(step)[:-1]] * unit
-        self.places = np.array([(x + s - (margin - 1.2) * unit, y + rng.uniform(-0.3, 0.3) * unit)
+        self.places = np.array([(x + s - (margin - 1.2) * unit, y + rng.uniform(-0.55, 0.55) * unit)
                                 for s in starts])
-        self.floor = h - (6 + margin + 1.7) * unit  # resting height of a fallen letter
+        self.floor = h - (6 + margin + 2.1) * unit  # resting height of a fallen letter
 
         # Share the written ink out between the letters, left to right, and
         # work out where each piece of it has to flow to.
@@ -494,7 +494,7 @@ class SolidWord:
             middle = np.array([x + wide / 2, y + high / 2])
             scale = 1.0
             if age < POP:  # it snaps solid with a small overshoot
-                scale = 1 + 0.22 * np.sin(np.pi * age / POP)
+                scale = 1 + 0.35 * np.sin(np.pi * age / POP)
                 shake = max(shake, 0.35 * (1 - age / POP))
             if gone > 0:
                 if gone >= 1:
