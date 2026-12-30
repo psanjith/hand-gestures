@@ -18,7 +18,8 @@ SPACING = 0.45  # gap between letters, in units
 
 APPEAR = 0.15   # how long the word takes to form
 LAUNCH = 0.50   # how long a thrown word takes to leave
-FLAME_FRAMES = 6  # drawings in one loop of the fire
+FLAME_FRAMES, FLAME_STEPS = 14, 3  # drawings in one loop of fire, and time between them
+FLAME_RATE = 14  # fire drawings per second
 REDRAW = 8   # drawings per second for moving materials, like hand animation
 MARGIN, FLAME_MARGIN = 3.9, 4.3  # empty space around a letter, in units
 DETAIL = 2   # letters are drawn this much larger, then shrunk for clean edges
@@ -42,7 +43,7 @@ SPELL_MATERIAL = {
     "STEEL": "steel", "SWORD": "steel", "GUARD": "steel", "IRON": "iron",
     "BULLET": "brass", "WOOD": "wood", "ICE": "ice", "FIRE": "fire", "WATER": "water",
     "OIL": "oil", "THUNDER": "bolt", "LIGHT": "light", "STORM": "cloud", "AIR": "cloud"}
-MOVING = {"fire", "water", "bolt"}
+MOVING = {"water", "bolt"}
 
 
 def shift(mask, dx, dy):
@@ -124,37 +125,60 @@ def reshape(mask, kind, unit, rng, frame):
     return mask
 
 
-def flame_roots(mask, unit, rng):
-    """Choose where flames grow from: spots along the top edge of the letter."""
-    columns = np.flatnonzero(mask.any(axis=0))
-    roots, x = [], columns[0] + 0.45 * unit
-    big = rng.random() < 0.5
-    while x < columns[-1] - 0.3 * unit:
-        y = np.argmax(mask[:, int(x)] > 0)
-        # Alternate big and small flames so that they never form an even row.
-        tall = rng.uniform(1.7, 2.5) if big else rng.uniform(0.7, 1.2)
-        wide = rng.uniform(0.62, 0.80) if big else rng.uniform(0.42, 0.58)
-        roots.append((x, y, wide * unit, tall * unit, rng.uniform(0, 2 * np.pi)))
-        x += (0.95 if big else 0.75) * unit * rng.uniform(0.9, 1.15)
-        big = not big
-    return roots
+def cloudy(shape, across, up, rng):
+    """Smooth random blotches from about 0 to 1, across x up pixels in size."""
+    total = 0
+    for part in (1, 0.5):
+        small = rng.random((int(shape[0] / (up * part)) + 3, int(shape[1] / (across * part)) + 3))
+        total = total + part * cv2.resize(small.astype(np.float32), shape[::-1],
+                                          interpolation=cv2.INTER_CUBIC)
+    return total / 1.5
 
 
-def flames(mask, roots, size, unit, frame):
-    """The letter with its flames, scaled by size, at one moment of the loop."""
-    out = mask.copy()
-    turn = 2 * np.pi * frame / FLAME_FRAMES
-    s = np.linspace(0, 1, 24)
-    for x, y, wide, tall, phase in roots:
-        high = tall * size * (1 + 0.16 * np.sin(turn + phase))
-        # A curl that travels upwards, stronger towards the tip.
-        middle = x + 0.34 * unit * s ** 1.2 * np.sin(3.4 * s - turn + phase)
-        half = wide * (0.35 + 0.65 * size) * (1 - s) ** 0.75 * (1 + 0.35 * np.sin(np.pi * s))
-        up = y + 0.55 * unit - s * (high + 0.55 * unit)
-        shape = np.r_[np.c_[middle - half, up], np.c_[middle + half, up][::-1]]
-        cv2.fillPoly(out, [np.int32(shape)], 255)
-    # Rounds off the notches where flames meet the letter.
-    return np.uint8(cv2.GaussianBlur(out, (0, 0), 0.07 * unit) > 127) * 255
+def make_fire(char, height, seed):
+    """Paint a burning letter by letting heat rise from it. Returns a loop."""
+    rng = np.random.default_rng(seed)
+    unit = height / 7.6
+    big = outline(char, unit * DETAIL, "fire", np.radians(rng.uniform(-2.5, 2.5)), rng)
+    size = (big.shape[1] // DETAIL, big.shape[0] // DETAIL)
+    face = cv2.resize(big, size, interpolation=cv2.INTER_AREA)
+    fuel = cv2.resize(face, None, fx=0.5, fy=0.5,
+                      interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+    h, w = fuel.shape
+    k = unit / 40  # everything below was tuned with 40-pixel units
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    span = FLAME_FRAMES * FLAME_STEPS
+    warm_up = 80
+    steps = warm_up + 2 * span
+    roll = int(np.ceil(4 * k * steps)) + 1
+    sway = cloudy((h + roll, w), max(4, 26 * k), max(4, 40 * k), rng) - 0.5
+    chill = cloudy((h + roll, w), max(4, 13 * k), max(4, 30 * k), rng)
+    heat, kept = np.zeros_like(fuel), []
+    for t in range(steps):
+        a, b = int(3 * k * t), int(4 * k * t)
+        c = chill[b:b + h]
+        heat = cv2.remap(heat, xs + 7 * k * sway[a:a + h], ys + 3.2 * k, cv2.INTER_LINEAR)
+        heat = np.clip(heat - 0.068 * (0.32 + 1.6 * c ** 2), 0, 1)
+        heat = cv2.GaussianBlur(np.maximum(heat, fuel * (0.8 + 0.2 * c)), (0, 0), 0.7)
+        if t >= warm_up and (t - warm_up) % FLAME_STEPS == 0:
+            kept.append(heat)
+
+    deep = np.clip(cv2.distanceTransform(np.uint8(face > 127), cv2.DIST_L2, 5) / (0.75 * unit), 0, 1)
+    top = np.clip(np.arange(size[1]) / unit, 0, 1)[:, None]  # never cut off flat
+    stops = [0, 0.22, 0.45, 0.68, 1]
+    paint = [(10, 10, 90), (20, 40, 205), (20, 120, 250), (60, 200, 255), (215, 250, 255)]
+    drawings = []
+    for i in range(FLAME_FRAMES):
+        # Fade the end of the loop into what came before its start.
+        mix = i / FLAME_FRAMES
+        now = cv2.resize(kept[i + FLAME_FRAMES] * (1 - mix) + kept[i] * mix, size,
+                         interpolation=cv2.INTER_CUBIC)
+        glow = np.clip(0.62 * now + 0.38 * deep, 0, 1)
+        color = np.stack([np.interp(glow, stops, [c[n] for c in paint]) for n in range(3)], -1)
+        alpha = np.clip((now - 0.10) / 0.16, 0, 1) * top
+        drawings.append((color.astype(np.float32), alpha.astype(np.float32),
+                         face.astype(np.float32) / 255))
+    return drawings
 
 
 def make_letter(char, height, material, seed, frame=0):
@@ -165,12 +189,8 @@ def make_letter(char, height, material, seed, frame=0):
     unit = height * DETAIL / 7.6
     tilt = np.radians(rng.uniform(-2.5, 2.5))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
-    base = face
-    if kind == "fire":
-        roots = flame_roots(base, unit, rng)
-        face = flames(base, roots, 1.0, unit, frame)
     h, w = face.shape
-    pen = max(1, int((0.03 if kind == "fire" else 0.10) * unit))
+    pen = max(1, int(0.10 * unit))
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
 
     color = np.empty((h, w, 3), np.float32)
@@ -226,13 +246,6 @@ def make_letter(char, height, material, seed, frame=0):
         color = tones[rng.integers(0, 5, n)][near].astype(np.float32)
         color[lower] = dark * 0.85 + side * 0.15
         color[upper] = light
-    elif kind == "fire":
-        # Hotter layers sit lower and deeper: red, orange, amber, pale yellow.
-        color[:] = dark
-        amber = middle * 0.45 + light * 0.55
-        for inset, size, tone in ((0.12, 0.74, middle), (0.27, 0.46, amber), (0.42, 0.20, light)):
-            core = shrink(base, int(inset * unit))
-            color[flames(core, roots, size, unit, frame) > 0] = tone
     elif kind == "water":
         color[lower] = dark
         band = np.sin(ys / unit * 1.7 + 0.8 * np.sin(xs / unit * 1.4 + frame * 2.1) + frame * 2.1)
@@ -253,7 +266,7 @@ def make_letter(char, height, material, seed, frame=0):
                         [float(v) for v in dark * 0.9], max(1, int(0.09 * unit)))
 
     # Push the letter back in depth, then ink around the block and its front.
-    depth = 0 if kind in ("fire", "bolt") else int((0.55 if kind == "cloud" else 0.85) * unit)
+    depth = 0 if kind == "bolt" else int((0.55 if kind == "cloud" else 0.85) * unit)
     grown = np.eye(depth + 1, dtype=np.uint8)
     body = cv2.dilate(face, grown, anchor=(depth, depth)) if depth else face
     out = np.empty_like(color)
@@ -272,6 +285,14 @@ def make_letter(char, height, material, seed, frame=0):
     return (cv2.resize(out, size, interpolation=cv2.INTER_AREA),
             cv2.resize(full, size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255,
             cv2.resize(face, size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255)
+
+
+def make_drawings(char, height, material, seed):
+    """All the drawings of one letter: one if it is still, more if it moves."""
+    kind = MATERIALS[material][0]
+    if kind == "fire":
+        return make_fire(char, height, seed)
+    return [make_letter(char, height, material, seed, f) for f in range(3 if kind in MOVING else 1)]
 
 
 def paste(frame, color, alpha, x, y):
@@ -303,7 +324,8 @@ class SolidWord:
         margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
         total, tall = (sum(step) + 1.6) * unit, (CAPITAL + 2 * margin) * unit
         # The word appears where it was written.
-        x = np.clip((low + high)[0] / 2 - total / 2, 10, max(10, w - 10 - total))
+        room = 10 + (1.0 * unit if self.kind == "fire" else 0)  # flames spread sideways
+        x = np.clip((low + high)[0] / 2 - total / 2, room, max(room, w - room - total))
         edge = (margin - 0.4) * unit  # empty border that may leave the screen
         y = np.clip((low + high)[1] / 2 - tall / 2, -edge, max(-edge, h - tall + edge))
         starts = np.r_[0, np.cumsum(step)[:-1]] * unit
@@ -319,9 +341,8 @@ class SolidWord:
         self.worker.start()
 
     def build(self):
-        frames = {"fire": FLAME_FRAMES}.get(self.kind, 3 if self.kind in MOVING else 1)
-        self.letters = [[make_letter(c, self.height, self.material, seed, f)
-                         for f in range(frames)] for c, seed in zip(self.word, self.seeds)]
+        self.letters = [make_drawings(c, self.height, self.material, seed)
+                        for c, seed in zip(self.word, self.seeds)]
 
     def throw(self, now):
         """Launch the word at the viewer, once it is solid."""
@@ -345,8 +366,9 @@ class SolidWord:
             return frame
         scale = grown + 5 * gone ** 2.2
         centre = np.array(self.size) / 2
+        rate = FLAME_RATE if self.kind == "fire" else REDRAW
         for i, (drawings, place) in enumerate(zip(self.letters, self.places)):
-            color, alpha, _ = drawings[int((now - self.start) * REDRAW + i) % len(drawings)]
+            color, alpha, _ = drawings[int((now - self.start) * rate + i) % len(drawings)]
             high, wide = alpha.shape
             middle = place + np.array([wide, high]) / 2
             middle = middle + (middle - centre) * 1.6 * gone ** 2.2
