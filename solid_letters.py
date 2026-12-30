@@ -24,6 +24,7 @@ GLYPHS = {
 
 APPEAR = 0.15   # how long the word takes to form
 LAUNCH = 0.50   # how long a thrown word takes to leave
+FLAME_FRAMES = 6  # drawings in one loop of the fire
 REDRAW = 8   # drawings per second for moving materials, like hand animation
 MARGIN, FLAME_MARGIN = 3.9, 4.3  # empty space around a letter, in units
 DETAIL = 2   # letters are drawn this much larger, then shrunk for clean edges
@@ -40,12 +41,13 @@ MATERIALS = {
     "water": ("water", (190, 104, 30), (232, 160, 66), (255, 244, 222), (140, 66, 18), (84, 34, 10)),
     "oil": ("water", (26, 18, 20), (54, 40, 44), (214, 176, 190), (16, 10, 12), (4, 2, 2)),
     "bolt": ("bolt", (0, 176, 240), (60, 226, 255), (235, 255, 255), (0, 104, 178), (10, 40, 78)),
+    "light": ("light", (150, 214, 246), (206, 244, 255), (246, 254, 255), (96, 176, 226), (50, 116, 170)),
     "cloud": ("cloud", (206, 184, 168), (240, 230, 222), (255, 255, 255), (170, 142, 124), (104, 80, 66)),
 }
 SPELL_MATERIAL = {
     "STEEL": "steel", "SWORD": "steel", "GUARD": "steel", "IRON": "iron",
     "BULLET": "brass", "WOOD": "wood", "ICE": "ice", "FIRE": "fire", "WATER": "water",
-    "OIL": "oil", "THUNDER": "bolt", "LIGHT": "bolt", "STORM": "cloud", "AIR": "cloud"}
+    "OIL": "oil", "THUNDER": "bolt", "LIGHT": "light", "STORM": "cloud", "AIR": "cloud"}
 MOVING = {"fire", "water", "bolt"}
 
 
@@ -159,22 +161,37 @@ def bend(mask, unit, rng, frame, wobble):
     return np.uint8(cv2.GaussianBlur(bent, (0, 0), max(1.0, 0.05 * unit)) > 127) * 255
 
 
-def flames(mask, reach, unit, rng):
-    """Pull the top edges of a mask up into a few big, leaning tongues."""
-    n = mask.shape[1]
-    tongue, x = np.zeros(n), -rng.uniform(0, 1.2) * unit
-    while x < n:  # tongues of uneven width and height, each peaking off centre
-        wide, tall, peak = rng.uniform(0.9, 2.0) * unit, rng.uniform(0.35, 1), rng.uniform(0.3, 0.75)
-        at = (np.arange(n) - x) / wide
-        rise = np.where(at < peak, at / peak, (1 - at) / (1 - peak))
-        tongue = np.maximum(tongue, tall * np.clip(rise, 0, 1) ** 1.5)
-        x += wide * 0.85
-    lean = rng.uniform(-0.35, 0.35)
+def flame_roots(mask, unit, rng):
+    """Choose where flames grow from: spots along the top edge of the letter."""
+    columns = np.flatnonzero(mask.any(axis=0))
+    roots, x = [], columns[0] + 0.45 * unit
+    big = rng.random() < 0.5
+    while x < columns[-1] - 0.3 * unit:
+        y = np.argmax(mask[:, int(x)] > 0)
+        # Alternate big and small flames so that they never form an even row.
+        tall = rng.uniform(1.7, 2.5) if big else rng.uniform(0.7, 1.2)
+        wide = rng.uniform(0.62, 0.80) if big else rng.uniform(0.42, 0.58)
+        roots.append((x, y, wide * unit, tall * unit, rng.uniform(0, 2 * np.pi)))
+        x += (0.95 if big else 0.75) * unit * rng.uniform(0.9, 1.15)
+        big = not big
+    return roots
+
+
+def flames(mask, roots, size, unit, frame):
+    """The letter with its flames, scaled by size, at one moment of the loop."""
     out = mask.copy()
-    for k in range(1, int(reach) + 1, 3):
-        part = mask * (tongue * reach > k)[None].astype(np.uint8)
-        out |= shift(part, lean * k + 0.12 * unit * np.sin(k / unit * 3), -k)
-    return cv2.morphologyEx(out, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
+    turn = 2 * np.pi * frame / FLAME_FRAMES
+    s = np.linspace(0, 1, 24)
+    for x, y, wide, tall, phase in roots:
+        high = tall * size * (1 + 0.16 * np.sin(turn + phase))
+        # A curl that travels upwards, stronger towards the tip.
+        middle = x + 0.34 * unit * s ** 1.2 * np.sin(3.4 * s - turn + phase)
+        half = wide * (0.35 + 0.65 * size) * (1 - s) ** 0.75 * (1 + 0.35 * np.sin(np.pi * s))
+        up = y + 0.55 * unit - s * (high + 0.55 * unit)
+        shape = np.r_[np.c_[middle - half, up], np.c_[middle + half, up][::-1]]
+        cv2.fillPoly(out, [np.int32(shape)], 255)
+    # Rounds off the notches where flames meet the letter.
+    return np.uint8(cv2.GaussianBlur(out, (0, 0), 0.07 * unit) > 127) * 255
 
 
 def make_letter(char, height, material, seed, frame=0):
@@ -186,12 +203,12 @@ def make_letter(char, height, material, seed, frame=0):
     tilt = np.radians(rng.uniform(-4, 4))
     face = reshape(outline(char, unit, kind, tilt, rng), kind, unit, rng, frame)
     face = bend(face, unit, rng, frame, 0.05 if kind in MOVING else 0.0)
-    redraw = np.random.default_rng([seed, frame])
     base = face
     if kind == "fire":
-        face = flames(base, 1.9 * unit, unit, redraw)
+        roots = flame_roots(base, unit, rng)
+        face = flames(base, roots, 1.0, unit, frame)
     h, w = face.shape
-    pen = max(2, int(0.10 * unit))
+    pen = max(1, int((0.03 if kind == "fire" else 0.10) * unit))
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
 
     color = np.empty((h, w, 3), np.float32)
@@ -208,9 +225,9 @@ def make_letter(char, height, material, seed, frame=0):
         # A hard horizon, like polished metal reflecting ground and sky.
         horizon = h * 0.54 - 0.16 * (xs - w / 2)
         color[ys > horizon] = dark
-        color[np.abs(ys - horizon + 0.22 * unit) < 0.13 * unit] = light
+        color[np.abs(ys - horizon + 0.16 * unit) < 0.07 * unit] = middle * 0.55 + light * 0.45
         color[(ys > horizon + 1.9 * unit)] = middle
-        color[lower], color[upper] = side * 0.4 + dark * 0.6, light
+        color[lower], color[upper] = side * 0.4 + dark * 0.6, middle * 0.5 + light * 0.5
     elif kind == "stone":
         color[lower], color[upper] = dark, light
         for _ in range(2):  # a crack runs one way, thinning as it goes
@@ -248,9 +265,12 @@ def make_letter(char, height, material, seed, frame=0):
         color[lower] = dark * 0.85 + side * 0.15
         color[upper] = light
     elif kind == "fire":
+        # Hotter layers sit lower and deeper: red, orange, amber, pale yellow.
         color[:] = dark
-        color[flames(shrink(base, int(0.24 * unit)), 1.2 * unit, unit, redraw) > 0] = middle
-        color[flames(shrink(base, int(0.52 * unit)), 0.6 * unit, unit, redraw) > 0] = light
+        amber = middle * 0.45 + light * 0.55
+        for inset, size, tone in ((0.12, 0.74, middle), (0.27, 0.46, amber), (0.42, 0.20, light)):
+            core = shrink(base, int(inset * unit))
+            color[flames(core, roots, size, unit, frame) > 0] = tone
     elif kind == "water":
         color[lower] = dark
         band = np.sin(ys / unit * 1.7 + 0.8 * np.sin(xs / unit * 1.4 + frame * 2.1) + frame * 2.1)
@@ -260,6 +280,9 @@ def make_letter(char, height, material, seed, frame=0):
     elif kind == "bolt":
         color[lower] = dark
         color[shrink(face, int(0.42 * unit)) > 0] = light
+    elif kind == "light":  # clean and bright, with only a soft edge
+        color[:] = light
+        color[lower] = middle
     elif kind == "cloud":
         color[(face > 0) & (shift(face, -2 * d, -2 * d) == 0)] = dark
         for _ in range(4):  # little curls
@@ -334,7 +357,7 @@ class SolidWord:
         self.worker.start()
 
     def build(self):
-        frames = 3 if self.kind in MOVING else 1
+        frames = {"fire": FLAME_FRAMES}.get(self.kind, 3 if self.kind in MOVING else 1)
         self.letters = [[make_letter(c, self.height, self.material, seed, f)
                          for f in range(frames)] for c, seed in zip(self.word, self.seeds)]
 
