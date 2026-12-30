@@ -1,4 +1,4 @@
-"""Turns written ink into solid, hand-drawn looking letters that act like the word.
+"""Turns written ink into a solid, hand-drawn looking word that can be thrown.
 
 Everything is flat colour with hard-edged shadows and ink outlines. Each kind of
 material changes the outline of the letters as well as their colour.
@@ -22,8 +22,7 @@ GLYPHS = {
     "U": ["00 05 16 36 45 40"], "V": ["00 26 40"], "W": ["00 16 23 36 40"],
     "X": ["00 46", "40 06"], "Y": ["00 23 40", "23 26"], "Z": ["00 40 06 46"]}
 
-FLARE, FLOW, STAGGER, POP = 0.10, 0.28, 0.06, 0.16  # seconds
-REST = 0.30     # how long heavy words hang before they fall
+APPEAR = 0.15   # how long the word takes to form
 LAUNCH = 0.50   # how long a thrown word takes to leave
 REDRAW = 8   # drawings per second for moving materials, like hand animation
 MARGIN, FLAME_MARGIN = 3.9, 4.3  # empty space around a letter, in units
@@ -158,16 +157,6 @@ def bend(mask, unit, rng, frame, wobble):
                      cv2.INTER_LINEAR)
     # Soften, then cut again, so that the outline is smooth and not stepped.
     return np.uint8(cv2.GaussianBlur(bent, (0, 0), max(1.0, 0.05 * unit)) > 127) * 255
-
-
-def pose(color, alpha, foot, angle, wide, tall):
-    """Turn, squash or stretch a drawing about the bottom of the letter."""
-    h, w = alpha.shape
-    c, s = np.cos(angle), np.sin(angle)
-    turn = np.array([[c * wide, -s * tall], [s * wide, c * tall]])
-    pivot = np.array([w / 2, foot])
-    move = np.float32(np.c_[turn, pivot - turn @ pivot])
-    return cv2.warpAffine(color, move, (w, h)), cv2.warpAffine(alpha, move, (w, h))
 
 
 def flames(mask, reach, unit, rng):
@@ -312,62 +301,30 @@ def paste(frame, color, alpha, x, y):
     area[:] = np.clip(area * (1 - a) + color[cut] * a, 0, 255).astype(np.uint8)
 
 
-def spread(lines, n):
-    """n points evenly spaced along several lines, in order."""
-    parts = [np.linspace(a, b, 12) for line in lines for a, b in zip(line, line[1:])]
-    points = np.vstack(parts)
-    return points[np.linspace(0, len(points) - 1, n).astype(int)]
-
-
-def ease(t):
-    t = np.clip(t, 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def tint(frame, tone, amount):
-    if amount > 0.01:
-        cv2.addWeighted(frame, 1 - amount, np.full_like(frame, tone), amount, 0, frame)
-
-
 class SolidWord:
     def __init__(self, word, ink, size, now):
         w, h = self.size = size
         points = np.vstack(ink)
         low, high = points.min(axis=0), points.max(axis=0)
-        self.rng = rng = np.random.default_rng()
+        rng = np.random.default_rng()
         self.word, self.start = word, now
         self.material = SPELL_MATERIAL.get(word, "stone")
-        self.kind, self.shade, self.tone, self.light, _, self.dark = MATERIALS[self.material]
-        self.heavy = self.kind in ("metal", "stone", "wood") and word not in ("GUARD", "HOLE")
+        self.kind = MATERIALS[self.material][0]
         # Letter widths in units of height / 7.6, to fit long words on screen.
         step = [(0 if c == "I" else 4) + 2.15 for c in word]
         height = int(np.clip((high - low)[1] * 1.5, 0.40 * h, 0.62 * h))
         self.height = height = int(min(height, 0.94 * w * 7.6 / (sum(step) + 2.0)))
-        self.unit = unit = height / 7.6
-        self.margin = margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
+        unit = height / 7.6
+        margin = FLAME_MARGIN if self.kind == "fire" else MARGIN
         total, tall = (sum(step) + 2.0) * unit, (6 + 2 * margin) * unit
+        # The word appears where it was written.
         x = np.clip((low + high)[0] / 2 - total / 2, 10, max(10, w - 10 - total))
-        y = np.clip((low + high)[1] / 2 - tall / 2, 0, max(0, h - 10 - tall))
+        edge = (margin - 1.9) * unit  # empty border that may leave the screen
+        y = np.clip((low + high)[1] / 2 - tall / 2, -edge, max(-edge, h - tall + edge))
         starts = np.r_[0, np.cumsum(step)[:-1]] * unit
-        self.places = np.array([(x + s - (margin - 1.9) * unit, y + rng.uniform(-0.25, 0.25) * unit)
+        self.places = np.array([(x + s - edge, y + rng.uniform(-0.25, 0.25) * unit)
                                 for s in starts])
-        self.floor = h - (6 + margin + 2.1) * unit  # resting height of a fallen letter
-
-        # Share the written ink out between the letters, left to right, and
-        # work out where each piece of it has to flow to.
-        written = spread([np.asarray(s, float) for s in ink if len(s) > 1], 40 * len(word))
-        written = written[np.argsort(written[:, 0], kind="stable")]
-        self.flow = []
-        for char, piece, place in zip(word, np.array_split(written, len(word)), self.places):
-            first = 2 if char == "I" else 0
-            lines = [np.array([(int(a) - first, int(b)) for a, b in line.split()], float)
-                     for line in GLYPHS[char]]
-            goal = place + (spread(lines, len(piece)) + margin) * unit
-            self.flow.append((piece[np.argsort(piece[:, 1])], goal[np.argsort(goal[:, 1])]))
         self.ink = [np.asarray(s, np.int32) for s in ink if len(s) > 1]
-        self.chips = [rng.uniform(-1, 1, (9, 4)) for _ in word]
-        self.bits = rng.random((40, 4))
-        self.offset = np.zeros(2)
         self.formed = self.thrown = None
 
         # Draw the letters in the background so that the camera never freezes.
@@ -389,200 +346,28 @@ class SolidWord:
         return False
 
     def finished(self, now):
-        return self.thrown is not None and now > self.thrown + LAUNCH + 0.35
+        return self.thrown is not None and now > self.thrown + LAUNCH
 
-    def fall(self, i, since):
-        """Drop of letter i after hanging in the air, with one small bounce."""
-        room = max(0.0, self.floor - self.places[i][1])
-        t, pull = since - REST - 0.05 * i, 5.0 * self.size[1]
-        hit = np.sqrt(2 * room / pull)
-        if t <= 0:
-            return 0.0, None
-        if t < hit:
-            return 0.5 * pull * t * t, None
-        after = t - hit
-        return room - max(0.0, 0.22 * pull * hit * after - 0.5 * pull * after ** 2), after
-
-    def world(self, frame, t):
-        """What the word does to its surroundings (t: seconds since it formed)."""
-        w, h = self.size
-        grow_in = float(ease(t / 0.9))
-        center = self.places.mean(axis=0) + self.offset + (self.unit * 5,) * 2
-        poly = lambda p, c: cv2.fillPoly(frame, [np.int32(p)], c, cv2.LINE_AA)
-        if self.kind == "fire":
-            tint(frame, (10, 60, 190), 0.16 * grow_in)
-            for a, b, c, d in self.bits:  # embers
-                life = (t * (0.35 + 0.5 * b) + c) % 1
-                spot = np.array([center[0] + (a - 0.5) * w * 0.8 + 20 * np.sin(9 * life + 6 * d),
-                                 center[1] + self.height * 0.6 - life * h * 0.8])
-                r = (3 + 7 * d) * (1 - life) * grow_in
-                poly(spot + np.array([(0, -1.6), (0.8, 0), (0, 1.2), (-0.8, 0)]) * r,
-                     self.tone if a > 0.4 else self.light)
-        elif self.kind == "ice":
-            tint(frame, (250, 215, 170), 0.18 * grow_in)
-            for k, (a, b, c, d) in enumerate(self.bits):  # shards grow in from the edges
-                long, wide = (0.10 + 0.20 * b) * h * grow_in, (0.03 + 0.05 * c) * h
-                along, lean = a * (w if k % 2 else h), (d - 0.5) * h * 0.12
-                tip = [(along - wide, 0), (along + lean, long), (along + wide, 0)]
-                if k % 2 == 0:
-                    tip = [(q, p) for p, q in tip]
-                if k % 4 > 1:
-                    tip = [(p, h - q) if k % 2 else (w - p, q) for p, q in tip]
-                poly(tip, (self.light, self.tone, self.shade)[k % 3])
-                cv2.line(frame, *[tuple(int(v) for v in q) for q in tip[:2]], self.dark, 1, cv2.LINE_AA)
-        elif self.kind == "water" and self.word != "OIL":
-            xs = np.arange(0, w + 24, 24)
-            for lift, tone, speed in ((0.27, self.shade, 2.2), (0.22, self.tone, -3.1)):
-                top = h - lift * h * grow_in + 13 * np.sin(xs / 95 + speed * t) * grow_in
-                over = frame.copy()
-                cv2.fillPoly(over, [np.int32(np.r_[np.c_[xs, top], [(w + 24, h), (0, h)]])], tone)
-                cv2.addWeighted(over, 0.72, frame, 0.28, 0, frame)
-                cv2.polylines(frame, [np.int32(np.c_[xs, top])], False, self.light, 4, cv2.LINE_AA)
-        elif self.word == "OIL":
-            for a, b, c, d in self.bits[:16]:  # long drips
-                x, top = center[0] + (a - 0.5) * self.height * 2, center[1] + self.height * 0.3
-                end = top + (h - top) * ease(t * (0.3 + 0.7 * b) - 0.3 * c)
-                cv2.line(frame, (int(x), int(top)), (int(x), int(end)), self.tone, int(5 + 9 * d))
-                cv2.circle(frame, (int(x), int(end)), int(5 + 8 * d), self.tone, -1, cv2.LINE_AA)
-        elif self.word == "LIGHT":
-            tint(frame, (235, 255, 255), 0.30 * grow_in)
-            for k in range(14):
-                a = k * np.pi / 7 + 0.25 * t
-                b = a + 0.10 + 0.05 * (k % 3)
-                reach = w * grow_in
-                over = [center, center + reach * np.array([np.cos(a), np.sin(a)]),
-                        center + reach * np.array([np.cos(b), np.sin(b)])]
-                poly(over, self.light)
-        elif self.kind == "bolt":
-            tint(frame, (70, 30, 30), 0.35 * grow_in)
-            turn, beat = divmod(t, 0.75)
-            if beat < 0.20:  # a new strike every beat
-                if beat < 0.06:
-                    tint(frame, (255, 255, 255), 0.55)
-                draw = np.random.default_rng([self.seeds[0], int(turn)])
-                x = np.linspace(draw.uniform(0, w), draw.uniform(0.1, 0.9) * w, 9)
-                p = np.c_[x + draw.normal(0, 45, 9), np.linspace(-10, h, 9)]
-                for tone, thick in ((self.dark, 20), (self.tone, 13), (self.light, 5)):
-                    cv2.polylines(frame, [np.int32(p)], False, tone, thick, cv2.LINE_AA)
-        elif self.kind == "cloud":
-            for a, b, c, d in self.bits[:24 if self.word == "STORM" else 9]:  # wind
-                x = ((a + t * (0.9 + 1.2 * b)) % 1.5 - 0.25) * w
-                xs = np.linspace(0, (0.10 + 0.2 * d) * w, 12)
-                p = np.c_[x + xs, c * h + 12 * np.sin(xs / 60 + 5 * t)]
-                cv2.polylines(frame, [np.int32(p)], False, self.light, int(2 + 3 * d), cv2.LINE_AA)
-        elif self.word == "HOLE":
-            size = np.array([0.36 * w, 0.13 * h]) * grow_in
-            spot = (int(w / 2), int(h * 0.86))
-            for k, tone in ((1.08, self.dark), (1.0, (0, 0, 0))):
-                cv2.ellipse(frame, spot, tuple(int(v * k) for v in size), 0, 0, 360, tone, -1, cv2.LINE_AA)
-
-    def draw(self, frame, now, hand=None):
-        t = now - self.start
-        w, h = self.size
+    def draw(self, frame, now):
         if self.formed is None:
-            # Glow until the letters are ready, then let the ink flow into them.
-            if t < FLARE or self.letters is None:
-                pulse = 6 + 4 * np.sin(t * 22)
-                cv2.polylines(frame, self.ink, False, self.tone, int(10 + pulse), cv2.LINE_AA)
-                cv2.polylines(frame, self.ink, False, (255, 255, 255), 5, cv2.LINE_AA)
+            if self.letters is None:  # keep the writing up until the word is ready
+                cv2.polylines(frame, self.ink, False, (255, 245, 220), 8, cv2.LINE_AA)
                 return frame
             self.formed = now
-        since = now - self.formed
-        solid = FLOW + STAGGER * (len(self.word) - 1) + POP
+        grown = min(1.0, 0.75 + 0.25 * (now - self.formed) / APPEAR)
         gone = 0.0 if self.thrown is None else (now - self.thrown) / LAUNCH
-        if since > solid and gone < 1:
-            self.world(frame, since - solid)
-        if self.word == "GUARD" and hand is not None and since > solid and not gone:
-            middle = self.places.mean(axis=0) + self.unit * 5  # a shield follows your hand
-            self.offset += 0.35 * (hand - middle - self.offset)
-
-        shake, centre = 0.0, np.array([w / 2, h / 2])
+        if gone >= 1:
+            return frame
+        scale = grown + 5 * gone ** 2.2
+        centre = np.array(self.size) / 2
         for i, (drawings, place) in enumerate(zip(self.letters, self.places)):
-            mine = since - i * STAGGER
-            if mine < FLOW:
-                begin, goal = self.flow[i]
-                k = float(ease(max(0, mine) / FLOW))
-                swirl = np.sin(np.pi * k) * self.unit * 1.2
-                turn = np.linspace(0, 7, len(begin))
-                p = begin * (1 - k) + goal * k + swirl * np.c_[np.cos(turn + 5 * k), np.sin(turn + 5 * k)]
-                r = 4 + k * 0.75 * self.unit
-                for grow_by, tone in ((4, self.dark), (0, self.tone if k > 0.5 else (255, 255, 255))):
-                    for q in p:
-                        cv2.circle(frame, (int(q[0]), int(q[1])), int(r + grow_by), tone, -1, cv2.LINE_AA)
-                continue
-            age = mine - FLOW
-            speed = REDRAW if self.kind in MOVING else REDRAW / 2
-            color, alpha, face = drawings[int(t * speed + i) % len(drawings)]
+            color, alpha, _ = drawings[int((now - self.start) * REDRAW + i) % len(drawings)]
             high, wide = alpha.shape
-            x, y = place + self.offset
-            landed, falling = None, 0.0
-            if self.heavy:
-                drop, landed = self.fall(i, since - solid)
-                y += drop
-                if landed is None and drop > 0:
-                    falling = min(1.0, drop / (0.3 * h))
-            else:
-                y += 0.03 * self.height * np.sin(2.2 * t + 0.6 * i) * min(1, age)
-            middle = np.array([x + wide / 2, y + high / 2])
-            scale = 1.0
-            if age < POP:  # it snaps solid with a small overshoot
-                scale = 1 + 0.12 * np.sin(np.pi * age / POP)
-                shake = max(shake, 0.35 * (1 - age / POP))
-            if gone > 0:
-                if gone >= 1:
-                    continue
-                scale = 1 + 5 * gone ** 2.2
-                middle = middle + (middle - centre) * 1.6 * gone ** 2.2
-            if landed is not None and landed < 0.3:
-                shake = max(shake, 1.3 * (1 - landed / 0.3))
-            if self.kind in ("metal", "ice") and scale == 1:  # hard bars of light pass by
-                across = np.arange(wide)[None] + np.arange(high)[:, None] * 0.6 + x - self.places[0][0]
-                far = across - ((t * 900) % 3600 - 200)
-                bars = ((np.abs(far) < 13) | (np.abs(far - 30) < 5)) & (face > 0.5)
-                if bars.any():
-                    color = np.where(bars[..., None], np.float32(self.light), color)
-            # Springy squash: hard at first, then a wobble that dies away.
-            hit = landed if landed is not None else age
-            spring = np.exp(-6.5 * hit) * np.cos(21 * hit) * (0.09 if landed is not None else 0.08)
-            tall_by = 1 - spring + 0.05 * falling
-            sway = 0.0 if landed is not None else 0.012 * np.sin(1.9 * t + 1.7 * i)
-            angle = sway + 0.2 * spring * (1 if i % 2 else -1)
-            if gone > 0:
-                angle += 0.5 * gone * (1 if i % 2 else -1)
-            foot = high - (self.margin - 1.0) * self.unit
-            color, alpha = pose(color, alpha, foot, angle, 1 / np.sqrt(tall_by), tall_by)
+            middle = place + np.array([wide, high]) / 2
+            middle = middle + (middle - centre) * 1.6 * gone ** 2.2
             if scale != 1:
                 shape = (int(wide * scale), int(high * scale))
                 color, alpha = cv2.resize(color, shape), cv2.resize(alpha, shape)
             paste(frame, color, alpha, int(middle[0] - alpha.shape[1] / 2),
                   int(middle[1] - alpha.shape[0] / 2))
-            burst = landed if self.heavy else age
-            if burst is not None and burst < 0.45:
-                self.scatter(frame, i, middle, burst)
-
-        if 0 < gone < 1:  # speed lines rush outwards
-            for a, b, c, d in self.bits:
-                ray = np.array([np.cos(a * 6.28), np.sin(a * 6.28)]) * w
-                r = 0.25 + 0.3 * b + 0.5 * gone
-                cv2.line(frame, tuple(int(v) for v in centre + ray * r),
-                         tuple(int(v) for v in centre + ray * (r + 0.12 + 0.2 * c)),
-                         (255, 255, 255), int(2 + 4 * d), cv2.LINE_AA)
-            shake = max(shake, gone)
-        elif gone >= 1:  # it hits: a flash in its own colour
-            tint(frame, self.light, max(0.0, 0.95 - (gone - 1) * LAUNCH / 0.35))
-        if shake > 0:
-            d = 7 * shake * np.array([np.sin(t * 95), np.cos(t * 80)])
-            frame = cv2.warpAffine(frame, np.float32([[1, 0, d[0]], [0, 1, d[1]]]),
-                                   frame.shape[1::-1], borderMode=cv2.BORDER_REFLECT)
         return frame
-
-    def scatter(self, frame, i, middle, since):
-        """Flat chips of the material fly off."""
-        for dx, dy, spin, size in self.chips[i]:
-            c = middle + self.height * np.array(
-                [dx * (0.35 + 1.5 * since), 0.4 + dy * 0.2 - since + 3.4 * since ** 2])
-            r = self.height * 0.04 * (1.3 + size) * (1 - since / 0.45)
-            a = spin * 3 + since * 9 * spin + np.array([0, 1.9, 4.1])
-            chip = np.int32(c + r * np.c_[np.cos(a), np.sin(a)])
-            cv2.fillPoly(frame, [chip], self.tone, cv2.LINE_AA)
-            cv2.polylines(frame, [chip], True, self.dark, 1, cv2.LINE_AA)

@@ -213,14 +213,7 @@ class Pen:
 
 def draw_ink(frame, strokes):
     """Brush-like ink: thin where a stroke starts and ends, thick between."""
-    # Blur a quarter-size copy: it looks the same and is much faster.
-    h, w = frame.shape[:2]
     lines = [smooth_stroke(s) for s in strokes if len(s) > 1]
-    if not lines:
-        return frame
-    glow = np.zeros((h // 4, w // 4, 3), np.uint8)
-    cv2.polylines(glow, [np.int32(p / 4) for p in lines], False, (255, 140, 30), 5, cv2.LINE_AA)
-    frame = cv2.add(frame, cv2.resize(cv2.GaussianBlur(glow, (0, 0), 2.3), (w, h)))
     for p in lines:
         ends = np.minimum(np.arange(len(p)), np.arange(len(p))[::-1])
         thick = 3 + 7 * np.minimum(1, ends / 9) + 1.5 * np.sin(np.arange(len(p)) * 0.35)
@@ -229,28 +222,6 @@ def draw_ink(frame, strokes):
             cv2.line(frame, tuple(map(int, a)), tuple(map(int, b)), (255, 245, 220),
                      max(2, int(size)), cv2.LINE_AA)
     return frame
-
-
-class Sparks:
-    """Little flecks of light that fall off the fingertips while writing."""
-
-    def __init__(self):
-        self.rng, self.live = np.random.default_rng(), []
-
-    def draw(self, frame, now, tip):
-        if tip is not None:
-            for _ in range(1):
-                self.live.append((now, np.array(tip), self.rng.normal(0, 110, 2),
-                                  self.rng.uniform(0.3, 0.8), self.rng.uniform(4, 11)))
-        self.live = [s for s in self.live if now - s[0] < s[3]]
-        for born, start, speed, life, size in self.live:
-            t = now - born
-            x, y = start + speed * t + np.array([0, 260 * t * t])
-            r = size * (1 - t / life)
-            star = [(0, -r), (r * 0.25, -r * 0.25), (r, 0), (r * 0.25, r * 0.25),
-                    (0, r), (-r * 0.25, r * 0.25), (-r, 0), (-r * 0.25, -r * 0.25)]
-            cv2.fillPoly(frame, [np.int32(np.array(star) + (x, y))],
-                         (255, 235, 190), cv2.LINE_AA)
 
 
 def label(frame, text, org, scale=0.7, color=(255, 255, 255)):
@@ -281,7 +252,7 @@ def main():
 
     pen, hold, pinch = Pen(), GestureHold(), Pinch()
     calibrating, touching, apart = None, [], []
-    spell, push, sparks = None, Push(), Sparks()
+    spell, push = None, Push()
     trace = deque(maxlen=3000)  # raw movement, saved with each cast
     open_frames, fps, previous = 0, 0.0, time.monotonic()
     message, start, stamp, misses = "", time.monotonic(), -1, 0
@@ -307,7 +278,7 @@ def main():
 
         frame = cv2.flip(frame, 1)
         h, w = frame.shape[:2]
-        raw, gap, reaching, open_hand, size = None, None, False, None, None
+        raw, gap, reaching, size = None, None, False, None
         if results.hand_landmarks:
             hand = results.hand_landmarks[0]
             flat = np.array([[(1 - lm.x) * w, lm.y * h] for lm in hand])
@@ -350,7 +321,6 @@ def main():
             raw = model.predict(normalize(
                 np.array([[v for lm in hand for v in (lm.x, lm.y)]])))[0]
             if raw == "five":
-                open_hand = flat[MIDDLE_BASE]
                 size = max(np.linalg.norm(flat[WRIST] - flat[MIDDLE_BASE]),
                            np.linalg.norm(flat[INDEX_BASE] - flat[PINKY_BASE]))
             if raw == "five" and not still:
@@ -395,11 +365,10 @@ def main():
                     message = "Could not read that"
 
         if spell:
-            frame = spell.draw(frame, time.monotonic(), open_hand)
+            frame = spell.draw(frame, time.monotonic())
             if spell.finished(time.monotonic()):
                 spell, message = None, ""
         frame = draw_ink(frame, pen.ink())
-        sparks.draw(frame, now, pen.tip if pen.down else None)
         if gap is not None:  # show where the tracker thinks both tips are
             for i in (THUMB_TIP, INDEX_TIP):
                 cv2.circle(frame, tuple(int(v) for v in flat[i]), 4, (80, 255, 80), -1)
